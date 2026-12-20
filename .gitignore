@@ -1,0 +1,16 @@
+# Python virtual environments and build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# OS and editor metadata
+.DS_Store
+
+# Local environment and Rivian session/credential files (never commit)
+.env
+session.json
+keys.json
+aliases.json
+home.json
+*.jsonl

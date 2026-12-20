@@ -1,0 +1,3 @@
+# Rivian skill dependencies (pinned to the versions in the working .venv)
+rivian-python-client[ble]==2.6.0   # Rivian API client; [ble] adds bleak for Bluetooth commands
+aiohttp==3.14.5                    # async HTTP used directly by rivian_cli.py
