@@ -7,34 +7,34 @@ An unofficial [Antigravity](https://antigravity.google) skill for monitoring and
 ## Capabilities
 
 ### Multi-Vehicle Support & Disambiguation
-- Manage multiple Rivians on the same account (R1S, R1T, R2) with friendly nicknames/aliases (`alias set r1s "<name-or-vin>"`).
-- Strict disambiguation: when a command targets a vehicle and you don't specify which one, the skill checks your fleet and asks before taking action.
+- Manage multiple Rivians on the same account (R1S, R1T, R2) with friendly nicknames/aliases (e.g., `r1s`, `r1t`, `r2`).
+- Strict disambiguation: when a request targets a vehicle and you don't specify which one, Antigravity checks your fleet and asks before taking action.
 
 ### Live Telemetry & Monitoring *(Read-Only, No Phone Key Required)*
 - State of charge (SoC), charge limit, estimated range (mi/km), and plugged-in status
 - Charging state, charger status, charge port state, and time remaining to target
 - Cabin interior temperature, target climate temperature, pre-conditioning status/type, front defrost/defog, pet mode, and steering wheel heat
 - Cloud online/offline status, last sync time, power state, gear, drive mode, odometer, 12V battery health, and current/available OTA versions
-- Optional `is_home` geofence detection and distance from home (`home set`)
+- Optional `is_home` geofence detection and distance from home
 
 ### Vehicle Health Diagnostics & HV Battery History *(Read-Only, No Phone Key Required)*
 - High-voltage (HV) battery pack capacity (kWh), cell type, thermal event flags, cold-weather regen/accel limits, and charger derate status
 - 12V battery health, brake fluid low, and wiper fluid state
-- Per-tire pressure status, plus optional exact per-tire PSI via WebSocket subscription (`--psi`)
-- Hardware diagnostic trouble codes (BTM modules), window calibration status, alarm/service mode flags, and OTA update alerts (`--alerts-only`)
-- Local HV battery capacity & health trend logging (`--log-health` appends to `~/.config/rivian/battery_health_history.jsonl`, viewable with `battery-history`)
+- Per-tire pressure status, plus optional exact per-tire PSI via WebSocket subscription
+- Hardware diagnostic trouble codes (BTM modules), window calibration status, alarm/service mode flags, and OTA update alerts
+- Local HV battery capacity & health trend logging (`~/.config/rivian/battery_health_history.jsonl`)
 
 ### Remote Charging & Climate Control *(Requires One-Time Phone Key + BLE Pairing)*
 - **Charging**: set charge limit (`50–100%`), start charging, or stop charging
 - **Climate**: enable/disable cabin pre-conditioning, set target temperature (`61–84°F` / `16–29°C`, `LO`, or `HI`), and toggle front defrost/defog
 - **Wake**: wake a sleeping vehicle
-- **Automatic Transport Routing**: automatically uses protobuf-encoded **Parallax** commands (`sendParallaxPayload`) when a vehicle advertises `PVS_ENRG_CMD` / `PVS_COMF_CMD` support, and falls back to legacy `sendVehicleCommand` otherwise. Pass `--wait` to stream command completion status over WebSocket.
+- **Automatic Transport Routing**: automatically uses protobuf-encoded **Parallax** commands (`sendParallaxPayload`) when a vehicle advertises `PVS_ENRG_CMD` / `PVS_COMF_CMD` support, and falls back to legacy `sendVehicleCommand` otherwise, with live command completion tracking.
 
 ### Navigation, Drive Time & Schedules *(No Phone Key Required)*
-- **`drive-time`**: estimate driving distance and duration from a vehicle's current GPS location to any address or place name
-- **`send-location`**: send an address, place name, or `lat,lng` directly to the vehicle's navigation screen
-- **`charging-schedules`**: inspect configured charging schedules
-- **`departure-schedule create`**: create recurring weekly cabin pre-conditioning departure schedules (with optional defrost and charge-schedule override)
+- **Drive-time estimates**: distance and duration from a vehicle's current GPS location to any address or place name
+- **Send to navigation**: push an address, place name, or `lat,lng` directly to the vehicle's navigation screen
+- **Charging schedules**: inspect configured charging schedules
+- **Departure schedules**: create recurring weekly cabin pre-conditioning schedules (with optional defrost and charge-schedule override)
 
 ### Optional Google Calendar Workflows (`gcalendar`)
 When paired with the Google Calendar plugin, the skill supports:
@@ -45,28 +45,22 @@ When paired with the Google Calendar plugin, the skill supports:
 
 ### Safety & Privacy Guardrails
 - **Read-only by default**: monitoring, health, drive-time, and schedule reads run without confirmation.
-- **Explicit confirmation for every write**: `charge`, `climate`, `wake`, `enroll-key`, `departure-schedule`, and `send-location` support `--dry-run` previews and require `--confirm` after your approval.
+- **Explicit confirmation for every write**: charging, climate, wake, key enrollment, departure schedules, and navigation writes preview first and require your approval before executing.
 - **Local-only credential storage**: session tokens, private keys, aliases, home coordinates, and battery logs live in `~/.config/rivian/` (`chmod 700` directory, `chmod 600` files) and are never printed to stdout.
 
 ---
 
-## Detailed Setup Guide
+## Setup Guide
 
 ### Prerequisites
 - **Antigravity** installed and configured
 - **Python 3.10+** (with `venv` and `pip`)
 - A **Rivian account** (MFA/OTP supported)
-- **Bluetooth** on your computer *(only needed once per vehicle if you want to pair a phone key for signed remote commands like `charge`, `climate`, and `wake`)*
+- **Bluetooth** on your computer *(only needed once per vehicle if you want to pair a phone key for signed remote commands like charging, climate, and wake)*
 - *(Optional)* **Google Calendar plugin** (`gcalendar`) for trip-prep and return-flight routines
 
-### Step 1: Clone the Repository
-**In Antigravity (conversational):**
-> *"Clone `https://github.com/dustinhess/rivian_antigravity_skill.git` into `~/.gemini/config/skills/rivian`, create a Python `.venv` inside it, and install `requirements.txt`."*
-
-*(Antigravity can handle both Steps 1 and 2 for you in a single prompt.)*
-
-**Or via terminal:**
-Clone directly into Antigravity's global skills directory so it is automatically discovered across all workspaces:
+### Step 1: Pull Down the Skill
+Run this one command in your terminal to clone the skill into Antigravity's global skills directory so it is automatically discovered across all workspaces:
 
 ```bash
 git clone https://github.com/dustinhess/rivian_antigravity_skill.git ~/.gemini/config/skills/rivian
@@ -80,104 +74,108 @@ To update later:
 git -C ~/.gemini/config/skills/rivian pull
 ```
 
-### Step 2: Create a Virtual Environment & Install Dependencies
-If you didn't have Antigravity do this in Step 1, install `rivian-python-client[ble]` (including `bleak` for optional BLE pairing) and `aiohttp` into `.venv`:
+From here on, setup and day-to-day operation happen right inside **Antigravity**.
 
-```bash
-python3 -m venv ~/.gemini/config/skills/rivian/.venv
-~/.gemini/config/skills/rivian/.venv/bin/pip install -r ~/.gemini/config/skills/rivian/requirements.txt
-```
+### Step 2: Install Dependencies (in Antigravity)
+Ask Antigravity:
 
-### Step 3: Authenticate with Your Rivian Account
-Run login directly in **your own terminal** so your password is never typed or echoed into chat history:
+> *"Set up the Python virtual environment for my new Rivian skill at `~/.gemini/config/skills/rivian` and install `requirements.txt`."*
 
-```bash
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py login --email "you@example.com"
-```
+Antigravity will create `.venv` and install `rivian-python-client[ble]` (including `bleak` for optional Bluetooth pairing) and `aiohttp`.
 
-If MFA / OTP is enabled on your Rivian account, complete verification with your 6-digit code in your terminal **or** in Antigravity chat (*"Complete my Rivian OTP verification with code 123456"*):
+### Step 3: Sign In to Rivian (in Antigravity)
+Ask Antigravity:
 
-```bash
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py verify-otp 123456
-```
+> *"Help me sign in to my Rivian account (`you@example.com`)."*
+
+Because your password should **never** be typed into chat history, Antigravity will give you a one-line login command to run in your own terminal so you can enter your password at a hidden prompt.
+
+If MFA / OTP is enabled on your account, you can finish verification right inside Antigravity chat:
+
+> *"Verify my Rivian OTP code: 123456"*
 
 This saves your session tokens locally in `~/.config/rivian/session.json` (`chmod 600`).
 
-### Step 4: Verify Vehicles, Set Aliases & Optional Home Geofence
-**In Antigravity (conversational):**
+### Step 4: Verify Vehicles, Set Aliases & Home Location (in Antigravity)
+Ask Antigravity:
+
 - *"Check my Rivian connection and list my vehicles."*
 - *"Set alias `r1s` for my R1S and `r1t` for my R1T."*
-- *"Set my Rivian home location to 123 Main St, City, ST."*
+- *"Set my Rivian home location to 123 Main St, City, ST."* *(optional — enables `is_home` detection and distance from home)*
 
-**Or via terminal:**
-Confirm API access and list the vehicles on your account:
+At this point, **all read-only monitoring, health diagnostics, drive-time estimates, sending locations to navigation, and creating departure schedules work immediately**.
 
-```bash
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py check
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py status
-```
+### Step 5: *(Optional)* Enroll & BLE-Pair a Phone Key (in Antigravity)
+Direct remote commands (**charging**, **climate**, and **wake**) require one enrolled phone key per vehicle:
 
-Set friendly short aliases for each vehicle (useful in both chat and CLI):
+1. Ask Antigravity:
+   > *"Enroll a phone key for my R1S named 'Antigravity Assistant'."*
 
-```bash
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py alias set r1s "<vehicle-name-or-vin>"
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py alias set r1t "<vehicle-name-or-vin>"
-```
+   Review the preview and confirm. This generates a local `secp256r1` ECDH keypair, registers the public key with Rivian, and saves the private key in `~/.config/rivian/keys.json` (`chmod 600`).
 
-Optionally configure a Home geofence (street address or `"lat,lng"`) so `status --json` reports `is_home` and `distance_from_home_miles`:
+2. Sit inside or next to the vehicle. On the Rivian touchscreen, open **Drivers & Keys**, select **Antigravity Assistant**, and tap **Set Up**.
 
-```bash
-~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py home set "123 Main St, City, ST"
-```
+3. Ask Antigravity:
+   > *"Pair the Rivian phone key over Bluetooth for my R1S."*
 
-At this point, **all read-only commands, `drive-time`, `send-location`, and `departure-schedule create` work immediately**.
-
-### Step 5: *(Optional)* Enroll & BLE-Pair a Phone Key for Signed Remote Commands
-Direct remote commands (`charge`, `climate`, and `wake`) require one enrolled phone key per vehicle:
-
-**In Antigravity (conversational):**
-1. *"Enroll a phone key for my R1S named 'Antigravity Assistant'."* *(Approve the confirmation preview.)*
-2. Sit inside or next to the vehicle, open **Drivers & Keys** on the Rivian touchscreen, select **Antigravity Assistant**, and tap **Set Up**.
-3. *"Pair the Rivian phone key over Bluetooth for my R1S."*
-4. *"Verify my Rivian key status and run a dry-run of climate on at 70°F for my R1S."*
-
-**Or via terminal:**
-1. **Enroll a key** (repeat for each vehicle you want to control):
-   ```bash
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py enroll-key "<vehicle>" --device-name "Antigravity Assistant" --confirm
-   ```
-   This generates a local `secp256r1` ECDH keypair, registers the public key with Rivian, and stores the private key in `~/.config/rivian/keys.json` (`chmod 600`).
-
-2. **Complete one-time BLE pairing** while sitting inside or next to the vehicle:
-   - On the Rivian touchscreen, open **Drivers & Keys**, select the newly added **Antigravity Assistant** key, and tap **Set Up**.
-   - Run:
-     ```bash
-     ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py pair-ble "<vehicle>"
-     ```
    Once paired over BLE, all future commands work over the cloud from anywhere without Bluetooth.
 
-3. **Verify pairing & run a safe dry-run**:
-   ```bash
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py check
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py climate on "<vehicle>" --temp 70 --dry-run
-   ```
-   `check` should now report `Key: enrolled + BLE paired` for that vehicle.
+4. Verify with Antigravity:
+   > *"Check my Rivian key status and run a dry-run of climate on at 70°F for my R1S."*
 
-### Step 6: Start Using It in Antigravity
-Once installed, ask Antigravity naturally, for example:
-- *"Check the battery and charging status of my Rivians."*
-- *"Run a health check with tire PSI on all my Rivians."*
-- *"Show me the HV battery capacity trend for my R1S."*
-- *"How far is the airport from my R1T?"*
-- *"Set my R1S charge limit to 85%."* *(Antigravity will preview and ask for confirmation first.)*
-- *"Pre-condition my R1T to 72°F with defrost on."* *(Preview + confirmation first.)*
-- *"Send '100 Main St, Chicago, IL' to my R1S navigation."*
-- *"Create a weekday 7:30 AM departure schedule at 70°F for my R1S."*
-- *"Prep my Rivian for my return flight."* *(Uses `gcalendar` + live flight checks.)*
+   Your vehicle should show **enrolled + BLE paired**.
 
 ---
 
-## CLI Subcommand Reference
+## Operating Your Rivians in Antigravity
+
+Just talk to Antigravity naturally — it will automatically activate the Rivian skill, handle disambiguation if you have multiple vehicles, and preview/ask for confirmation before any write action.
+
+### Live Status & Monitoring
+- *"Check the battery and charging status of my Rivians."*
+- *"Is my R1S plugged in and at home?"*
+- *"How much time is left on my R1T's charge?"*
+
+### Health Diagnostics & HV Battery Trends
+- *"Run a health check with exact tire PSI on all my Rivians."*
+- *"Check if any of my Rivians have active health alerts or OTA updates."*
+- *"Log a battery health snapshot and show me the HV capacity trend for my R1S."*
+
+### Charging & Climate Control *(preview + confirmation required)*
+- *"Set my R1S charge limit to 85%."*
+- *"Start charging my R1T."* / *"Stop charging my R1S."*
+- *"Pre-condition my R1T to 72°F with front defrost on."*
+- *"Turn off climate pre-conditioning on my R1S."*
+- *"Wake my R1S."*
+
+### Navigation, Drive Time & Schedules
+- *"How far is the airport from my R1T?"*
+- *"Send '100 Main St, Chicago, IL' to my R1S navigation."*
+- *"Show the charging schedules for my R1S."*
+- *"Create a weekday 7:30 AM departure schedule at 70°F for my R1S."*
+
+### Google Calendar & Return-Flight Prep *(with `gcalendar`)*
+- *"Check tomorrow's calendar and let me know if either Rivian needs a higher charge limit."*
+- *"I'm heading out in 20 minutes to my next meeting — warm up my R1S and send the address to navigation."*
+- *"Prep my Rivian for my return flight."* *(Auto-detects the destination airport and parked Rivian, monitors live flight timing at T−60 and T−30, and pre-conditions at T−20.)*
+
+---
+
+## Troubleshooting & Configuration
+
+- **Custom config directory**: Set the `RIVIAN_CONFIG_DIR` environment variable to store `session.json`, `keys.json`, `aliases.json`, `home.json`, and `battery_health_history.jsonl` somewhere other than `~/.config/rivian/`.
+- **Session expired (`RivianUnauthenticated`)**: Ask Antigravity *"Help me re-authenticate with Rivian"* and re-run the login + OTP flow.
+- **Phone key limit reached (`RivianPhoneLimitReachedError`)**: Remove an unused phone key in the Rivian mobile app before enrolling a new one.
+- **BLE pairing fails on macOS**: Grant Bluetooth permission to your terminal application in *System Settings → Privacy & Security → Bluetooth*, and ensure **Set Up** is active on the vehicle touchscreen.
+- **Command accepted but vehicle doesn't act**: Ask Antigravity to verify key status (`enrolled + BLE paired`), check whether the vehicle is plugged in (for `charge start`), and inspect command status.
+- **Rate limits & timeouts**: Avoid tight polling loops. The CLI bounds HTTP requests with a 25s timeout and retries idempotent reads once on transient network errors.
+
+---
+
+<details>
+<summary><strong>Advanced: Direct CLI Subcommand Reference</strong></summary>
+
+The skill invokes `~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py <subcommand>`.
 
 | Subcommand | Phone Key? | Write Confirmation? | Description |
 | :--- | :---: | :---: | :--- |
@@ -201,16 +199,7 @@ Once installed, ask Antigravity naturally, for example:
 
 For API endpoints, Parallax vs. legacy command mapping, and advanced details, see [`references/api_reference.md`](./references/api_reference.md).
 
----
-
-## Troubleshooting & Configuration
-
-- **Custom config directory**: Set the `RIVIAN_CONFIG_DIR` environment variable to store `session.json`, `keys.json`, `aliases.json`, `home.json`, and `battery_health_history.jsonl` somewhere other than `~/.config/rivian/`.
-- **Session expired (`RivianUnauthenticated`)**: Re-run `login --email <email>` and `verify-otp <code>` in your terminal.
-- **Phone key limit reached (`RivianPhoneLimitReachedError`)**: Remove an unused phone key in the Rivian mobile app before running `enroll-key`.
-- **BLE pairing fails on macOS**: Grant Bluetooth permission to your terminal application in *System Settings → Privacy & Security → Bluetooth*, and ensure **Set Up** is active on the vehicle touchscreen.
-- **Command accepted but vehicle doesn't act**: Verify `check` shows `enrolled + BLE paired`, re-run with `--wait` to inspect command status, and verify the vehicle is plugged in before `charge start`.
-- **Rate limits & timeouts**: Avoid tight polling loops. The CLI bounds HTTP requests with a 25s timeout and retries idempotent reads once on transient network errors.
+</details>
 
 ## License
 
