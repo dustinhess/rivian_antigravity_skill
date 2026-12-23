@@ -1,6 +1,6 @@
 # Rivian API & CLI Reference
 
-This skill uses `rivian-python-client` (`2.6.0+`) installed in `~/.gemini/config/skills/rivian/.venv`.
+This skill uses `rivian-python-client` (`2.6.0+`) installed in `~/.agents/skills/rivian/.venv`.
 
 ## Endpoints & Protocols
 
@@ -55,25 +55,25 @@ Rivian vehicles gradually migrated remote commands from legacy `sendVehicleComma
 
 ## One-Time Setup
 
-Run `rivian_cli.py` using `~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py`:
+Run `rivian_cli.py` using `~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py`:
 
 1. **Authenticate (Rivian Account + MFA/OTP)** — Have the user run this in their terminal so their password is never echoed into chat logs:
    ```bash
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py login --email "<rivian-email>"
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py verify-otp <6-digit-code>
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py login --email "<rivian-email>"
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py verify-otp <6-digit-code>
    ```
 2. **Verify Vehicles & Set Friendly Aliases**:
    ```bash
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py check
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py alias set r1s "<vehicle-name-or-vin>"
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py alias set r1t "<vehicle-name-or-vin>"
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py alias set r2 "<vehicle-name-or-vin>"
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py check
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py alias set r1s "<vehicle-name-or-vin>"
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py alias set r1t "<vehicle-name-or-vin>"
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py alias set r2 "<vehicle-name-or-vin>"
    ```
 3. **Enroll & Pair a Phone Key (Required Once Per Vehicle for Signed Commands)**:
    - Monitoring (`status`), `send-location`, and `departure-schedule create` work immediately after login. Direct remote commands (`charge`, `climate`, `wake`) require an enrolled key per vehicle:
    ```bash
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py enroll-key "<vehicle>" --device-name "Antigravity Assistant" --confirm
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py enroll-key "<vehicle>" --device-name "Antigravity Assistant" --confirm
    # Install optional bleak dependency once if needed, then pair over BLE near the vehicle with "Set Up" tapped on touchscreen:
-   ~/.gemini/config/skills/rivian/.venv/bin/pip install "rivian-python-client[ble]"
-   ~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py pair-ble "<vehicle>"
+   ~/.agents/skills/rivian/.venv/bin/python3 -m pip install "rivian-python-client[ble]"
+   ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py pair-ble "<vehicle>"
    ```

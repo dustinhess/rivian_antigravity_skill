@@ -24,6 +24,17 @@ An unofficial [Antigravity](https://antigravity.google) skill for monitoring and
 - Hardware diagnostic trouble codes (BTM modules), window calibration status, alarm/service mode flags, and OTA update alerts
 - Local HV battery capacity & health trend logging (`~/.config/rivian/battery_health_history.jsonl`)
 
+### Capability & Telemetry Discovery *(Read-Only, No Phone Key Required)*
+- **Capability inspection** (`capabilities --json`): inspect advertised vehicle features, Parallax vs. legacy command routes, and key/BLE status
+- **Telemetry discovery** (`discover [vehicle] --json`): compare queryable client properties with returned values and timestamps (excluding GPS, keys, and credentials)
+
+### Diagnostics & Private Trend Analytics *(Read-Only, No Phone Key Required)*
+- **Freshness & trend diagnostics** (`diagnose [vehicle] --psi --json`): checks active alerts, telemetry freshness, HV battery capacity deltas, unplugged parked-loss baselines and anomaly detection, per-tire PSI drift vs. peer tires, observed charging kW, and metered charging efficiency (`--input-kwh`)
+- **Optional private observation history** (`--record`): retains up to 365 private observations per vehicle (without GPS or VIN) in `~/.config/rivian/observations-<hash>.json`
+
+### Read-Only Return-Flight Trip Planner *(No Phone Key Required)*
+- **DST-aware trip planning** (`trip-plan`): computes charging start time, flight check-in windows, and cabin pre-conditioning time in destination local time, using vehicle ETA, recent observed charging rate, supplied `--kw`, or a clearly labeled 4 kW fallback
+
 ### Remote Charging & Climate Control *(Requires One-Time Phone Key + BLE Pairing)*
 - **Charging**: set charge limit (`50–100%`), start charging, or stop charging
 - **Climate**: enable/disable cabin pre-conditioning, set target temperature (`61–84°F` / `16–29°C`, `LO`, or `HI`), and toggle front defrost/defog
@@ -63,15 +74,15 @@ When paired with the Google Calendar plugin, the skill supports:
 Run this one command in your terminal to clone the skill into Antigravity's global skills directory so it is automatically discovered across all workspaces:
 
 ```bash
-git clone https://github.com/dustinhess/rivian_antigravity_skill.git ~/.gemini/config/skills/rivian
+git clone https://github.com/dustinhess/rivian_antigravity_skill.git ~/.agents/skills/rivian
 ```
 
-*(Alternatively, to install only for a single project workspace, clone into `.agents/skills/rivian` inside that repo.)*
+*(Using `~/.agents/skills/rivian` makes the skill available across Antigravity, Claude Code, and Codex. Alternatively, to install only for a single project workspace, clone into `.agents/skills/rivian` inside that repo.)*
 
 To update later:
 
 ```bash
-git -C ~/.gemini/config/skills/rivian pull
+git -C ~/.agents/skills/rivian pull
 ```
 
 From here on, setup and day-to-day operation happen right inside **Antigravity**.
@@ -79,7 +90,7 @@ From here on, setup and day-to-day operation happen right inside **Antigravity**
 ### Step 2: Install Dependencies (in Antigravity)
 Ask Antigravity:
 
-> *"Set up the Python virtual environment for my new Rivian skill at `~/.gemini/config/skills/rivian` and install `requirements.txt`."*
+> *"Set up the Python virtual environment for my new Rivian skill at `~/.agents/skills/rivian` and install `requirements.txt`."*
 
 Antigravity will create `.venv` and install `rivian-python-client[ble]` (including `bleak` for optional Bluetooth pairing) and `aiohttp`.
 
@@ -140,6 +151,8 @@ Just talk to Antigravity naturally — it will automatically activate the Rivian
 - *"Run a health check with exact tire PSI on all my Rivians."*
 - *"Check if any of my Rivians have active health alerts or OTA updates."*
 - *"Log a battery health snapshot and show me the HV capacity trend for my R1S."*
+- *"Show the advertised capabilities and telemetry coverage for my R1S."*
+- *"Run diagnostics with tire PSI on my R1T and record this observation for trend tracking."*
 
 ### Charging & Climate Control *(preview + confirmation required)*
 - *"Set my R1S charge limit to 85%."*
@@ -157,7 +170,8 @@ Just talk to Antigravity naturally — it will automatically activate the Rivian
 ### Google Calendar & Return-Flight Prep *(with `gcalendar`)*
 - *"Check tomorrow's calendar and let me know if either Rivian needs a higher charge limit."*
 - *"I'm heading out in 20 minutes to my next meeting — warm up my R1S and send the address to navigation."*
-- *"Prep my Rivian for my return flight."* *(Auto-detects the destination airport and parked Rivian, monitors live flight timing at T−60 and T−30, and pre-conditions at T−20.)*
+- *"Prep my Rivian for my return flight."* *(Auto-detects the destination airport and parked Rivian, computes a DST-aware `trip-plan`, monitors live flight timing at T−60 and T−30, and pre-conditions at T−20.)*
+- *"Build a read-only return-flight trip plan for my R1S arriving at ORD at 7:15 PM."*
 
 ---
 
@@ -175,7 +189,7 @@ Just talk to Antigravity naturally — it will automatically activate the Rivian
 <details>
 <summary><strong>Advanced: Direct CLI Subcommand Reference</strong></summary>
 
-The skill invokes `~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/config/skills/rivian/scripts/rivian_cli.py <subcommand>`.
+The skill invokes `~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py <subcommand>`.
 
 | Subcommand | Phone Key? | Write Confirmation? | Description |
 | :--- | :---: | :---: | :--- |
@@ -185,6 +199,10 @@ The skill invokes `~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/co
 | `status [vehicle]` | No | — | Live SoC, range, charging, climate, OTA (`--json`, `--unit`, `--log-health`) |
 | `health [vehicle]` | No | — | HV/12V battery, tires (`--psi`), fluids, DTCs, OTAs (`--alerts-only`, `--log-health`, `--json`) |
 | `battery-history [vehicle]` | No | — | View HV battery capacity & health trend (`--limit`, `--json`) |
+| `capabilities [vehicle]` | No | — | Inspect advertised features, command routes, and key/BLE status (`--json`) |
+| `discover [vehicle]` | No | — | Inventory queryable client properties and timestamps without GPS/keys (`--json`) |
+| `diagnose [vehicle]` | No | — | Check alerts, freshness, and trends (`--psi`, `--record`, `--input-kwh`, `--json`) |
+| `trip-plan <vehicle> --arrival <ISO>` | No | — | Read-only DST-aware charge, check-in, and pre-conditioning planner (`--airport`, `--timezone`, `--target`, `--cabin-f`, `--kw`, `--buffer-minutes`, `--climate-minutes`) |
 | `drive-time <vehicle> <dest>` | No | — | Estimate distance and duration from current GPS (`--json`) |
 | `charging-schedules <vehicle>` | No | — | List configured charging schedules (`--json`) |
 | `alias list\|set\|remove` | No | — | Manage friendly vehicle nicknames |
@@ -200,6 +218,10 @@ The skill invokes `~/.gemini/config/skills/rivian/.venv/bin/python3 ~/.gemini/co
 For API endpoints, Parallax vs. legacy command mapping, and advanced details, see [`references/api_reference.md`](./references/api_reference.md).
 
 </details>
+
+## Versioning
+
+Releases follow `YYYY.MM.DD.N` calendar versioning (tracked in [`VERSION`](./VERSION) and GitHub Releases), where `N` increments for each release on the same day. The first release using this scheme is `2026.12.23.1`.
 
 ## License
 

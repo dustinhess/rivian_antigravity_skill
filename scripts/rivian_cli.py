@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import hashlib
+import re
 import json
 import math
 import os
@@ -22,13 +24,14 @@ import stat
 import sys
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 from rivian import Rivian, parallax
-from rivian.const import VehicleCommand
+from rivian.const import VehicleCommand, VEHICLE_STATE_PROPERTIES, VEHICLE_STATES_SUBSCRIPTION_ONLY_PROPERTIES
 from rivian.exceptions import (
     RivianApiException,
     RivianApiRateLimitError,
@@ -898,6 +901,153 @@ def _check_gql_vehicle_state(data: dict[str, Any], vehicle_name: str) -> dict[st
     return state
 
 
+def _capabilities(vehicle, key):
+    """Reflect client support without expanding the CLI's confirmed control surface."""
+    features = vehicle["supported_features"]
+    commands = {}
+    for command in VehicleCommand:
+        flag = parallax.vehicle_command_feature(command)
+        commands[command.name] = {"feature": flag, "advertised": features.get(flag),
+                                  "route": "parallax" if flag and features.get(flag) == "AVAILABLE" else "legacy"}
+    return {"name": vehicle["name"], "model": vehicle["model"], "features": features,
+            "key_enrolled": bool(key), "ble_paired": bool(key.get("ble_paired")),
+            "client_commands": commands, "subscription_only": sorted(VEHICLE_STATES_SUBSCRIPTION_ONLY_PROPERTIES)}
+
+
+def _reported_time(value):
+    try:
+        if isinstance(value, str) and not value.isdigit():
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return stamp.astimezone(timezone.utc) if stamp.tzinfo else None
+        numeric = float(value)
+        return datetime.fromtimestamp(numeric/1000 if numeric > 1e11 else numeric, timezone.utc)
+    except (ValueError, OverflowError, TypeError, OSError):
+        return None
+
+
+def _trip_plan(status, estimate, args, now):
+    """Return advice only. Perform time arithmetic in UTC, including across DST."""
+    try:
+        arrival = datetime.fromisoformat(args.arrival.replace("Z", "+00:00"))
+        if arrival.tzinfo is None:
+            raise ValueError
+        zone = ZoneInfo(args.timezone) if args.timezone else arrival.tzinfo
+    except (ValueError, ZoneInfoNotFoundError):
+        raise SystemExit("Provide an ISO arrival with UTC offset and a valid destination time zone.")
+    arrival = arrival.astimezone(timezone.utc)
+    if arrival <= now:
+        raise SystemExit("Arrival must be in the future.")
+    def local(t):
+        return t.astimezone(zone).isoformat(timespec="minutes")
+
+    plan = dict(airport=args.airport, arrival=local(arrival), target_pct=args.target,
+                cabin_f=args.cabin_f, climate_at=local(arrival-timedelta(minutes=args.climate_minutes)),
+                charge_at=None, check_ins=[local(arrival-timedelta(minutes=m)) for m in (60, 30)
+                                          if arrival-timedelta(minutes=m) > now])
+    soc, capacity = status.get("battery_soc_pct"), status.get("battery_capacity_kwh")
+    if status.get("plugged_in") is not True:
+        return dict(plan, basis="unplugged" if status.get("plugged_in") is False else "plug status unknown")
+    if not isinstance(soc, (int, float)) or not 0 <= soc <= 100:
+        return dict(plan, basis="charge level unavailable")
+    if soc >= args.target:
+        return dict(plan, basis="target already reached")
+    eta = status.get("time_to_end_of_charge_min")
+    if (args.target == status.get("charge_limit_pct") and isinstance(eta, (int, float)) and eta > 0
+            and status.get("charger_state") == "charging_active"):
+        minutes, basis = eta, "vehicle ETA for current target"
+    elif isinstance(capacity, (int, float)) and capacity > 0:
+        observed = _reported_time(estimate.get("observed_kw_at"))
+        measured = (estimate.get("observed_kw") if observed and status.get("charger_state") == "charging_active"
+                    and 0 <= (now-observed).total_seconds() <= args.max_age_minutes*60 else None)
+        rate = args.kw or measured or 4.0
+        basis = "supplied net kW" if args.kw else "observed charging rate" if measured else "assumed 4 kW"
+        minutes = 60 * capacity * (args.target - soc) / 100 / rate
+        plan["net_kw"] = rate
+    else:
+        return dict(plan, basis="battery capacity unavailable")
+    start = arrival - timedelta(minutes=math.ceil(minutes)+args.buffer_minutes)
+    return dict(plan, basis=basis, minutes=math.ceil(minutes), charge_at=local(start),
+                insufficient_lead_time=start < now, already_charging=status.get("charger_state") == "charging_active")
+
+
+async def cmd_discovery(args):
+    from vehicle_trends import trends
+    if args.command == "trip-plan" and (args.kw is not None and (not math.isfinite(args.kw) or args.kw <= 0)
+            or min(args.buffer_minutes, args.climate_minutes) < 0):
+        raise SystemExit("Use positive charging power and nonnegative time buffers.")
+    if args.input_kwh is not None and (not args.vehicle or not math.isfinite(args.input_kwh) or args.input_kwh <= 0):
+        raise SystemExit("Meter input requires one selected vehicle and positive kWh.")
+    client = _make_client(_load_session())
+    try:
+        vehicles = _extract_vehicles(await _fetch_user_info(client, include_phones=False))
+        targets = [_resolve_vehicle(vehicles, args.vehicle, _load_aliases())] if args.vehicle else vehicles
+        keys, now, results = _load_keys(), datetime.now(timezone.utc), []
+        for v in targets:
+            item = _capabilities(v, keys.get(v["id"]) or {})
+            results.append(item)
+            if args.command == "capabilities":
+                continue
+            wanted = set(STATUS_PROPERTIES | HEALTH_PROPERTIES)
+            if args.command == "discover":
+                wanted |= set(VEHICLE_STATE_PROPERTIES)
+            wanted = {k for k in wanted if not re.search(r"location|address|token|key|password|secret", k, re.I)}
+            async def read():
+                return await (await client.get_vehicle_state(v["id"], properties=set(wanted))).json()
+            try:
+                payload = await _retry_read(read)
+            except (RivianApiException, aiohttp.ClientError, TimeoutError):
+                item.update(status="unknown", coverage="vehicle read failed")
+                continue
+            state = (payload.get("data") or {}).get("vehicleState") or {}
+            fields = {k: {"available": _val(state, k) is not None,
+                          "timestamp": state[k].get("timeStamp", state[k].get("timestamp"))
+                          if isinstance(state.get(k), dict) else None} for k in sorted(wanted)}
+            item["coverage"] = dict(requested=len(wanted), available=sum(x["available"] for x in fields.values()),
+                                    errors=len(payload.get("errors") or []))
+            if args.command == "discover":
+                item["telemetry"] = fields
+            if not state:
+                item["status"] = "unknown"
+                continue
+            status = _format_vehicle_status(v, state, "f")
+            stamp = _reported_time(fields["batteryLevel"]["timestamp"]) or _reported_time(status.get("last_sync"))
+            fresh = bool(stamp and -60 <= (now-stamp).total_seconds() <= args.max_age_minutes*60)
+            item["last_sync"] = status.get("last_sync")
+            item["sample_at"] = stamp.isoformat() if stamp else None
+            item["fresh"] = fresh
+            psi = {}
+            if args.psi:
+                try:
+                    psi = await _fetch_tire_psi(client, v["id"])
+                except (RivianApiException, aiohttp.ClientError, TimeoutError):
+                    pass
+                item["coverage"]["tire_readings"] = sum(x is not None for x in psi.values())
+            health = _build_health_report(v, state, psi)
+            path = CONFIG_DIR / ("observations-" + hashlib.sha256(v["id"].encode()).hexdigest()[:20] + ".json")
+            rows = _read_json(path).get("rows", [])
+            sample = dict(at=item["sample_at"], capacity=status["battery_capacity_kwh"],
+                          soc=status["battery_soc_pct"], odometer=status["odometer_miles"],
+                          plugged=status["plugged_in"], charging=status["charger_state"] == "charging_active",
+                          psi=psi, input_kwh=args.input_kwh)
+            if fresh and not payload.get("errors") and (not rows or stamp > _reported_time(rows[-1]["at"])):
+                rows = (rows+[sample])[-365:]
+                if args.record:
+                    _write_json(path, {"rows": rows})
+            item["trends"] = trends(rows)
+            item["alerts"] = health["alerts"] + item["trends"]["alerts"]
+            incomplete = not fresh or payload.get("errors") or (args.psi and not psi)
+            item["status"] = "unknown" if incomplete else "warning" if item["alerts"] else "healthy"
+            if args.command == "trip-plan":
+                item["plan"] = ({"basis": "refresh telemetry before planning"} if incomplete
+                                else _trip_plan(status, item["trends"], args, now))
+            if args.command != "discover":
+                item.pop("client_commands", None)
+                item.pop("subscription_only", None)
+        print(json.dumps({"vehicles": results, "count": len(results)}, indent=2))
+    finally:
+        await client.close()
+
+
 async def cmd_status(args: argparse.Namespace) -> None:
     session = _load_session()
     client = _make_client(session)
@@ -1348,7 +1498,7 @@ async def cmd_pair_ble(args: argparse.Namespace) -> None:
     except ImportError as exc:
         raise SystemExit(
             "Error: BLE pairing requires `bleak`. Install it in the skill venv:\n"
-            "  ~/.gemini/config/skills/rivian/.venv/bin/pip install \"rivian-python-client[ble]\""
+            "  ~/.agents/skills/rivian/.venv/bin/python3 -m pip install \"rivian-python-client[ble]\""
         ) from exc
 
     session = _load_session()
@@ -1790,6 +1940,25 @@ def build_parser() -> argparse.ArgumentParser:
         description="Monitor and control Rivian vehicles via Rivian GraphQL & Parallax APIs.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    for mode in ("discover", "capabilities", "diagnose", "trip-plan"):
+        cmd = sub.add_parser(mode, help="Read available features, telemetry or estimated trip timing as JSON")
+        cmd.add_argument("vehicle", **({} if mode == "trip-plan" else {"nargs": "?"}))
+        cmd.add_argument("--json", action="store_true")
+        cmd.add_argument("--record", action="store_true", help="Keep private trend samples for fresh observations")
+        cmd.add_argument("--psi", action="store_true", help="Request tire pressures via subscription")
+        cmd.add_argument("--input-kwh", type=float, help="Metered energy supplied since previous sample")
+        cmd.add_argument("--max-age-minutes", type=int, default=60)
+        if mode == "trip-plan":
+            cmd.add_argument("--arrival", required=True, help="Flight arrival ISO time with UTC offset")
+            cmd.add_argument("--timezone", help="Destination IANA time zone")
+            cmd.add_argument("--airport", default=None, help="Destination airport IATA code or name")
+            cmd.add_argument("--target", type=int, choices=range(50,101), default=85)
+            cmd.add_argument("--cabin-f", type=int, choices=range(61,85), default=70)
+            cmd.add_argument("--kw", type=float, help="Known effective charging power in kW")
+            cmd.add_argument("--buffer-minutes", type=int, default=45)
+            cmd.add_argument("--climate-minutes", type=int, default=20)
+        cmd.set_defaults(func=cmd_discovery)
 
     # login
     p_login = sub.add_parser("login", help="Authenticate with Rivian account (supports MFA/OTP)")
