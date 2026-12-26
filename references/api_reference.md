@@ -38,7 +38,7 @@ Rivian vehicles gradually migrated remote commands from legacy `sendVehicleComma
 2. Each Rivian vehicle has its own key entry in `keys.json` keyed by `vehicle_id`.
 3. Rivian vehicles require a one-time local BLE handshake (`pair-ble`, using `rivian.ble.pair_phone` via `bleak`) while near the vehicle with **Set Up** selected on the vehicle touchscreen for that key. Once paired, all commands work over the cloud without Bluetooth.
 4. **Commands that do NOT require an enrolled phone key**:
-   - `check`, `vehicles`, `status`, `health`, `drive-time`, `charging-schedules`
+   - `check`, `vehicles`, `status`, `health`, `drive-time`, `charging-schedules` (`getChargingSchedules` / `setChargingSchedules` for `--delete` and `--clear`)
    - `send-location` (`parseAndShareLocationToVehicle`)
    - `departure-schedule create` (`createDepartureSchedule` — preconditions cabin ahead of departure time)
 

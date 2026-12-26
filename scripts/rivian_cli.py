@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import getpass
 import hashlib
+import logging
 import re
 import json
 import math
@@ -25,11 +26,13 @@ import sys
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+import vehicle_monitor
 from rivian import Rivian, parallax
 from rivian.const import VehicleCommand, VEHICLE_STATE_PROPERTIES, VEHICLE_STATES_SUBSCRIPTION_ONLY_PROPERTIES
 from rivian.exceptions import (
@@ -251,6 +254,9 @@ def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> flo
 
 
 def _is_plugged_in(charger_state: Any, charger_status: Any) -> bool | None:
+    if charger_status in {"chrgr_sts_not_connected", "not_connected"} and charger_state in {
+            "charging_active", "charging_complete", "charging_stopped", "charging_connecting"}:
+        return None
     if isinstance(charger_status, str) and charger_status.startswith("chrgr_sts_connected"):
         return True
     if charger_state in {"charging_active", "charging_complete", "charging_stopped", "charging_connecting"}:
@@ -360,11 +366,11 @@ def _make_client(session: dict[str, Any], *, require_auth: bool = True) -> Rivia
             "Error: Not logged in. Run `login --email <your-rivian-email>` first."
         )
     return _build_rivian_client(
-        access_token=session.get("access_token", ""),
-        refresh_token=session.get("refresh_token", ""),
-        csrf_token=session.get("csrf_token", ""),
-        app_session_token=session.get("app_session_token", ""),
-        user_session_token=session.get("user_session_token", ""),
+        access_token=session.get("access_token") or "",
+        refresh_token=session.get("refresh_token") or "",
+        csrf_token=session.get("csrf_token") or "",
+        app_session_token=session.get("app_session_token") or "",
+        user_session_token=session.get("user_session_token") or "",
     )
 
 
@@ -631,6 +637,28 @@ async def _dispatch_vehicle_command(
     }
 
 
+def _check_wait_result(res: dict[str, Any]) -> str | None:
+    """Return an error summary if a waited vehicle command timed out or failed."""
+    result = res.get("result")
+    cmd = res.get("command", "command")
+    if not isinstance(result, dict):
+        return f"Rivian command {cmd} confirmation unavailable (no result returned)."
+    if res.get("transport") == "parallax":
+        progress = str(result.get("progress") or "").lower()
+        status = str(result.get("status") or "").lower()
+        error = result.get("error")
+        if progress != "complete" or status in {"failed", "invalid_request", "not_supported", "unknown", "error"} or error:
+            detail = f"progress={progress or 'unknown'}, status={status or 'unknown'}"
+            if error:
+                detail += f", error={error}"
+            return f"Rivian Parallax command {cmd} did not complete cleanly ({detail})."
+        return None
+    state = str(result.get("state") or "").upper()
+    if state not in {"PROCESSED", "COMPLETED"}:
+        return f"Rivian legacy command {cmd} did not complete cleanly (state={state or 'unknown'})."
+    return None
+
+
 def _require_confirm(args: argparse.Namespace, preview: dict[str, Any]) -> bool:
     if getattr(args, "dry_run", False) or not getattr(args, "confirm", False):
         print("DRY RUN (no command sent). Pass --confirm to execute:")
@@ -676,11 +704,11 @@ async def cmd_login(args: argparse.Namespace) -> None:
 
         session = {
             "username": email,
-            "csrf_token": client._csrf_token,
-            "app_session_token": client._app_session_token,
-            "user_session_token": client._user_session_token,
-            "access_token": client._access_token,
-            "refresh_token": client._refresh_token,
+            "csrf_token": client._csrf_token or "",
+            "app_session_token": client._app_session_token or "",
+            "user_session_token": client._user_session_token or "",
+            "access_token": client._access_token or "",
+            "refresh_token": client._refresh_token or "",
             "otp_pending": False,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -713,11 +741,11 @@ async def cmd_verify_otp(args: argparse.Namespace) -> None:
         await client.validate_otp(session["username"], args.code.strip())
         new_session = {
             "username": session["username"],
-            "csrf_token": client._csrf_token,
-            "app_session_token": client._app_session_token,
-            "user_session_token": client._user_session_token,
-            "access_token": client._access_token,
-            "refresh_token": client._refresh_token,
+            "csrf_token": client._csrf_token or "",
+            "app_session_token": client._app_session_token or "",
+            "user_session_token": client._user_session_token or "",
+            "access_token": client._access_token or "",
+            "refresh_token": client._refresh_token or "",
             "otp_pending": False,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -1025,9 +1053,12 @@ async def cmd_discovery(args):
             health = _build_health_report(v, state, psi)
             path = CONFIG_DIR / ("observations-" + hashlib.sha256(v["id"].encode()).hexdigest()[:20] + ".json")
             rows = _read_json(path).get("rows", [])
+            ev = vehicle_monitor.evidence(status, state, now, _reported_time, args.max_age_minutes)
             sample = dict(at=item["sample_at"], capacity=status["battery_capacity_kwh"],
                           soc=status["battery_soc_pct"], odometer=status["odometer_miles"],
-                          plugged=status["plugged_in"], charging=status["charger_state"] == "charging_active",
+                          plugged=status["plugged_in"] if ev["plug_known"] else None,
+                          charging=ev["plug_known"] and status["charger_state"] == "charging_active",
+                          is_home=status["is_home"] if ev["location_fresh"] else None,
                           psi=psi, input_kwh=args.input_kwh)
             if fresh and not payload.get("errors") and (not rows or stamp > _reported_time(rows[-1]["at"])):
                 rows = (rows+[sample])[-365:]
@@ -1048,6 +1079,36 @@ async def cmd_discovery(args):
         await client.close()
 
 
+async def _guard_automation(client, vehicle, args):
+    """Repeat eligibility checks immediately before a scheduled write."""
+    key = getattr(args, "action_key", None)
+    expected = getattr(args, "expected_limit", None)
+    if key is None and expected is None:
+        return
+    async def _read_state() -> dict[str, Any]:
+        resp = await client.get_vehicle_state(vehicle["id"], properties=set(STATUS_PROPERTIES))
+        return await resp.json()
+
+    data = await _retry_read(_read_state)
+    state = (data.get("data") or {}).get("vehicleState") or {}
+    if not state or data.get("errors"):
+        raise SystemExit("Incomplete pre-command telemetry")
+    status = _format_vehicle_status(vehicle, state, home=_load_home())
+    evidence = vehicle_monitor.evidence(status, state, datetime.now(timezone.utc), _reported_time, 10)
+    if expected is not None:
+        if not evidence["limit_ready"] or status["charge_limit_pct"] != expected:
+            raise SystemExit("Telemetry stale or charge limit changed. Replan.")
+        if not (args.percent == 70 < expected or args.percent in (85, 100) and args.percent > expected):
+            raise SystemExit("Outside approved automated limit changes")
+    if key is not None:
+        if not evidence["trip_ready"]:
+            raise SystemExit("Vehicle ineligible or stale for automated trip preparation")
+        if args.command == "climate" and (args.defrost or args.unit != "f" or args.temp != "69"):
+            raise SystemExit("Outside approved cabin settings")
+        vehicle_monitor.action_window(CONFIG_DIR, vehicle["id"], _read_json, _write_json,
+                                      datetime.now(timezone.utc), key=key, location=getattr(args, "location", None))
+
+
 async def cmd_status(args: argparse.Namespace) -> None:
     session = _load_session()
     client = _make_client(session)
@@ -1065,9 +1126,40 @@ async def cmd_status(args: argparse.Namespace) -> None:
 
             data = await _retry_read(_do)
             state = _check_gql_vehicle_state(data, v["name"])
-            return _format_vehicle_status(v, state, args.unit, home=home)
+            status = _format_vehicle_status(v, state, args.unit, home=home)
+            if not (args.monitor or args.record or args.calendar_file or args.miles is not None):
+                return status
+            if data.get("errors") or not state:
+                raise SystemExit("Incomplete vehicle state for monitoring")
+            from vehicle_planning import plan
+            now = datetime.now(timezone.utc)
+            status.update(vehicle_monitor.evidence(status, state, now, _reported_time, args.max_age_minutes))
+            status["charging_features"] = {k: val for k, val in v["supported_features"].items()
+                                           if "charg" in k.casefold()}
+            rows = vehicle_monitor.update_history(status, CONFIG_DIR, _read_json, _write_json, now, args.record)
+            inputs = dict(status)
+            if not (status["plug_known"] or status["last_known"]):
+                inputs["plugged_in"] = None
+            if not (status["location_fresh"] or status["last_known"]):
+                inputs["is_home"] = None
+            if not (status["fresh"] or status["last_known"]):
+                inputs["last_sync"] = None
+            status["plan"] = plan(inputs, rows, now, miles=args.miles, departure=args.departure,
+                                  forecast_f=args.forecast_f, available_minutes=args.available_minutes)
+            if not status["limit_ready"]:
+                status["plan"]["charge_limit_suggestion_pct"] = None
+            if args.calendar_file:
+                status["calendar"] = vehicle_monitor.calendar_review(args, status, now)
+                if args.record and status["trip_ready"] and status["calendar"]["status"] == "ready":
+                    vehicle_monitor.action_window(CONFIG_DIR, v["id"], _read_json, _write_json, now,
+                                                  review=status["calendar"])
+            return status
 
+        if args.max_age_minutes <= 0 or ((args.calendar_file or args.miles is not None) and not args.vehicle):
+            raise SystemExit("Use a positive freshness window and select a vehicle for trip planning")
         results = list(await asyncio.gather(*(_poll_status(v) for v in targets)))
+        if args.record and not args.vehicle:
+            vehicle_monitor.update_fleet(results, CONFIG_DIR, _read_json, _write_json)
 
         if getattr(args, "log_health", False):
             _record_battery_health_entries(results, source="status")
@@ -1299,9 +1391,20 @@ async def cmd_health(args: argparse.Namespace) -> None:
 
 def _record_battery_health_entries(items: list[dict[str, Any]], source: str) -> None:
     """Append one JSONL snapshot per vehicle to `BATTERY_HEALTH_LOG_FILE`."""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_config_dir()
     recorded_at = datetime.now(timezone.utc).isoformat()
-    with BATTERY_HEALTH_LOG_FILE.open("a", encoding="utf-8") as fh:
+    fd = os.open(
+        str(BATTERY_HEALTH_LOG_FILE),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+        stat.S_IRUSR | stat.S_IWUSR,
+    )
+    try:
+        os.chmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        fh = os.fdopen(fd, "a", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
         for item in items:
             # Normalize capacity/derate keys across both `status` and `health` payloads.
             cap_kwh = item.get("hv_battery_capacity_kwh")
@@ -1412,6 +1515,94 @@ async def cmd_battery_history(args: argparse.Namespace) -> None:
             print(f"  - {ts}Z | {cap} | {odo} | SoC {soc} | 12V {v12}")
 
 
+def _sanitize_charging_schedule(sc: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {k: v for k, v in sc.items() if k != "__typename"}
+    if isinstance(cleaned.get("location"), dict):
+        cleaned["location"] = {k: v for k, v in cleaned["location"].items() if k != "__typename"}
+    return cleaned
+
+
+def _summarize_charging_schedule(sc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "enabled": sc.get("enabled"),
+        "weekDays": sc.get("weekDays"),
+        "startTime": sc.get("startTime"),
+        "duration": sc.get("duration"),
+        "amperage": sc.get("amperage"),
+    }
+
+
+async def _charging_schedule_data(request: Awaitable[aiohttp.ClientResponse], error: str) -> dict[str, Any]:
+    """Extract a complete GraphQL data object without logging response payloads."""
+    logger = logging.getLogger(Rivian.__module__)
+    previous_disabled = logger.disabled
+    logger.disabled = True
+    try:
+        response = await request
+        response.raise_for_status()
+        payload = await response.json()
+    except (
+        RivianApiException, aiohttp.ClientError, OSError, ValueError, TypeError, AttributeError, KeyError,
+    ):
+        raise SystemExit(error) from None
+    finally:
+        logger.disabled = previous_disabled
+
+    if (
+        not isinstance(payload, dict)
+        or payload.get("errors") not in (None, [])
+        or not isinstance(payload.get("data"), dict)
+    ):
+        raise SystemExit(error)
+    return payload["data"]
+
+
+def _valid_charging_schedule(schedule: Any) -> bool:
+    """Require the full schedule returned by the Rivian client's query."""
+    if not isinstance(schedule, dict):
+        return False
+    days = schedule.get("weekDays")
+    if (
+        not isinstance(days, list)
+        or any(not isinstance(day, str) for day in days)
+        or any(type(schedule.get(key)) is not int for key in ("startTime", "duration", "amperage"))
+        or type(schedule.get("enabled")) is not bool
+        or "location" not in schedule
+    ):
+        return False
+    location = schedule["location"]
+    return location is None or (
+        isinstance(location, dict)
+        and all(
+            type(location.get(key)) in (int, float) and -limit <= location[key] <= limit
+            for key, limit in (("latitude", 90), ("longitude", 180))
+        )
+    )
+
+
+async def _read_charging_schedules(client: Rivian, vehicle_id: str, error: str) -> list[dict[str, Any]]:
+    data = await _charging_schedule_data(client.get_charging_schedules(vehicle_id), error)
+    vehicle = data.get("getVehicle")
+    schedules = vehicle.get("chargingSchedules") if isinstance(vehicle, dict) else None
+    if not isinstance(schedules, list) or not all(map(_valid_charging_schedule, schedules)):
+        raise SystemExit(error)
+    return schedules
+
+
+def _charging_schedule_preview_id(
+    vehicle_id: str, action: str, schedules: list[dict[str, Any]], indices: set[int],
+) -> str:
+    """Bind approval to the complete ordered schedule state and the selected operation."""
+    try:
+        snapshot = json.dumps(
+            [vehicle_id, action, list(map(_sanitize_charging_schedule, schedules)), sorted(indices)],
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+    except (ValueError, TypeError):
+        raise SystemExit("Error: Unable to preview malformed charging schedules.") from None
+    return hashlib.sha256(snapshot.encode()).hexdigest()
+
+
 async def cmd_charging_schedules(args: argparse.Namespace) -> None:
     session = _load_session()
     client = _make_client(session)
@@ -1419,9 +1610,90 @@ async def cmd_charging_schedules(args: argparse.Namespace) -> None:
     try:
         user_info = await _fetch_user_info(client, include_phones=False)
         vehicle = _resolve_vehicle(_extract_vehicles(user_info), args.vehicle, aliases)
-        resp = await client.get_charging_schedules(vehicle["id"])
-        data = await resp.json()
-        schedules = ((data.get("data") or {}).get("getVehicle") or {}).get("chargingSchedules") or []
+        schedules = await _read_charging_schedules(
+            client, vehicle["id"], "Error: Unable to read complete Rivian charging schedules.",
+        )
+
+        if args.clear or args.delete:
+            if args.clear:
+                remove_set = set(range(1, len(schedules) + 1))
+                action = "clear_charging_schedules"
+            else:
+                if not schedules:
+                    raise SystemExit("Error: No charging schedules configured to delete.")
+                invalid = [idx for idx in args.delete if idx < 1 or idx > len(schedules)]
+                if invalid:
+                    raise SystemExit(
+                        f"Error: Invalid charging schedule index(es) {invalid}. "
+                        f"Valid range is 1..{len(schedules)}."
+                    )
+                remove_set = set(args.delete)
+                action = "delete_charging_schedules"
+
+            removed = [
+                {"index": i, **_summarize_charging_schedule(sc)}
+                for i, sc in enumerate(schedules, 1)
+                if i in remove_set
+            ]
+            remaining = [
+                _sanitize_charging_schedule(sc)
+                for i, sc in enumerate(schedules, 1)
+                if i not in remove_set
+            ]
+            preview_id = _charging_schedule_preview_id(vehicle["id"], action, schedules, remove_set)
+            preview = {
+                "action": action,
+                "vehicle": vehicle["name"],
+                "vehicle_id": vehicle["id"],
+                "preview_id": preview_id,
+                "current_count": len(schedules),
+                "removing_count": len(removed),
+                "remaining_count": len(remaining),
+                "removing": removed,
+            }
+            if args.dry_run or not args.confirm:
+                if not args.json:
+                    print("DRY RUN (no command sent). Pass --confirm and the displayed --preview-id to execute:")
+                print(json.dumps(preview, indent=2))
+                return
+            if args.preview_id != preview_id:
+                raise SystemExit(
+                    "Error: A matching --preview-id is required. "
+                    "Run the same action with --dry-run to review the current schedules."
+                )
+
+            write_error = "Error: Rivian did not confirm the update. Check current schedules before retrying."
+            write_data = await _charging_schedule_data(
+                client.set_charging_schedules(vehicle["id"], remaining), write_error,
+            )
+            result = write_data.get("setChargingSchedules")
+            if not isinstance(result, dict) or result.get("success") is not True:
+                raise SystemExit(write_error)
+            verify_error = "Error: Could not verify the update. Check current schedules before retrying."
+            observed = await _read_charging_schedules(client, vehicle["id"], verify_error)
+            if list(map(_sanitize_charging_schedule, observed)) != remaining:
+                raise SystemExit(verify_error)
+
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "vehicle": vehicle["name"],
+                            "action": action,
+                            "removed_count": len(removed),
+                            "remaining_count": len(remaining),
+                            "verified": True,
+                        },
+                        indent=2,
+                    )
+                )
+                return
+            print(
+                f"Updated and verified charging schedules for {vehicle['name']}: "
+                f"removed {len(removed)}, {len(remaining)} remaining."
+            )
+            return
+
         if args.json:
             print(json.dumps({"vehicle": vehicle["name"], "schedules": schedules}, indent=2))
             return
@@ -1567,6 +1839,7 @@ async def cmd_charge(args: argparse.Namespace) -> None:
         }
         if not _require_confirm(args, preview):
             return
+        await _guard_automation(client, vehicle, args)
 
         key_rec = _get_vehicle_key_record(vehicle, user_info)
         res = await _dispatch_vehicle_command(
@@ -1579,6 +1852,10 @@ async def cmd_charge(args: argparse.Namespace) -> None:
             wait=args.wait,
         )
         print(json.dumps(res, indent=2))
+        if args.wait:
+            err = _check_wait_result(res)
+            if err:
+                raise SystemExit(f"Error: {err}")
     finally:
         await client.close()
 
@@ -1618,6 +1895,7 @@ async def cmd_climate(args: argparse.Namespace) -> None:
         }
         if not _require_confirm(args, preview):
             return
+        await _guard_automation(client, vehicle, args)
 
         key_rec = _get_vehicle_key_record(vehicle, user_info)
         results = []
@@ -1633,6 +1911,10 @@ async def cmd_climate(args: argparse.Namespace) -> None:
             )
             results.append(res)
         print(json.dumps(results if len(results) > 1 else results[0], indent=2))
+        if args.wait:
+            errors = [err for res in results if (err := _check_wait_result(res))]
+            if errors:
+                raise SystemExit("Error: " + "; ".join(errors))
     finally:
         await client.close()
 
@@ -1662,6 +1944,10 @@ async def cmd_wake(args: argparse.Namespace) -> None:
             wait=args.wait,
         )
         print(json.dumps(res, indent=2))
+        if args.wait:
+            err = _check_wait_result(res)
+            if err:
+                raise SystemExit(f"Error: {err}")
     finally:
         await client.close()
 
@@ -1681,13 +1967,14 @@ async def cmd_send_location(args: argparse.Namespace) -> None:
         }
         if not _require_confirm(args, preview):
             return
+        await _guard_automation(client, vehicle, args)
 
         resp = await client.send_location_to_vehicle(vehicle["id"], args.location)
         data = await resp.json()
         pub = (((data.get("data") or {}).get("parseAndShareLocationToVehicle") or {}).get("publishResponse")) or {}
         result_code = pub.get("result")
         print(json.dumps({"vehicle": vehicle["name"], "response": data}, indent=2))
-        if data.get("errors") or (result_code is not None and result_code != 0):
+        if data.get("errors") or result_code != 0:
             raise SystemExit(
                 f"Error: Rivian declined navigation destination for '{vehicle['name']}' (result={result_code})."
             )
@@ -1713,6 +2000,15 @@ async def cmd_drive_time(args: argparse.Namespace) -> None:
         if lat is None or lng is None:
             raise SystemExit(f"Error: Could not read GPS location for '{vehicle['name']}'.")
 
+        if args.origin:
+            matches = await _retry_read(lambda: client.search_places(args.origin, float(lat), float(lng)))
+            if not matches:
+                raise SystemExit("Unable to resolve previous stop")
+            origin = matches[0]
+            coordinate = (origin.get("location") or {}).get("coordinate") or {}
+            lat, lng = coordinate.get("latitude"), coordinate.get("longitude")
+            if lat is None or lng is None:
+                raise SystemExit("Previous stop has no coordinates")
         results = await _retry_read(lambda: client.search_places(args.destination, float(lat), float(lng)))
         if not results:
             raise SystemExit(f"Error: No Rivian place match found for '{args.destination}'.")
@@ -1723,6 +2019,7 @@ async def cmd_drive_time(args: argparse.Namespace) -> None:
         out = {
             "vehicle": vehicle["name"],
             "destination_query": args.destination,
+            "origin_address": (origin.get("location") or {}).get("formattedAddress") if args.origin else None,
             "matched_name": top.get("name"),
             "address": (top.get("location") or {}).get("formattedAddress"),
             "drive_distance_miles": round(dist_m * M_TO_MILES, 1) if isinstance(dist_m, (int, float)) else None,
@@ -1814,6 +2111,11 @@ async def cmd_departure_schedule_create(args: argparse.Namespace) -> None:
         resp = await client.create_departure_schedule(vehicle["id"], schedule)
         data = await resp.json()
         print(json.dumps({"vehicle": vehicle["name"], "response": data}, indent=2))
+        created = (data.get("data") or {}).get("createDepartureSchedule") or {}
+        if data.get("errors") or created.get("success") is not True:
+            raise SystemExit(
+                f"Error: Rivian rejected departure schedule creation for '{vehicle['name']}'."
+            )
     finally:
         await client.close()
 
@@ -1882,8 +2184,8 @@ async def cmd_home(args: argparse.Namespace) -> None:
             session = _load_session()
             client = _make_client(session)
             try:
-                # Bias search near first available vehicle GPS; fall back to contiguous US center.
-                bias_lat, bias_lng = 39.8283, -98.5795
+                # Bias search near first available vehicle GPS if possible
+                bias_lat, bias_lng = 39.8, -98.6
                 user_info = await _fetch_user_info(client, include_phones=False)
                 vehicles = _extract_vehicles(user_info)
                 for v in vehicles:
@@ -1987,6 +2289,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--unit", choices=["f", "c", "both"], default="f", help="Temperature unit (default: f)")
     p_status.add_argument("--log-health", action="store_true", help="Append HV battery health snapshot to history log")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_status.add_argument("--monitor", action="store_true", help="Add freshness, plug checks and planning advice")
+    p_status.add_argument("--record", action="store_true", help="Record private observations and account membership")
+    p_status.add_argument("--max-age-minutes", type=int, default=10)
+    p_status.add_argument("--miles", type=float, help="Full planned driving including returns, zero only on verified no-trip days")
+    p_status.add_argument("--forecast-f", type=float)
+    p_status.add_argument("--available-minutes", type=float, help="Verified charging window")
+    p_status.add_argument("--departure", help="Offset-aware departure time")
+    p_status.add_argument("--calendar-file", help="Private gcalendar JSON for a single day")
+    p_status.add_argument("--calendar-limit", type=int, default=50)
+    p_status.add_argument("--day")
+    p_status.add_argument("--timezone")
+    p_status.add_argument("--fetched-at")
+    p_status.add_argument("--event-key")
+    p_status.add_argument("--revision")
+    p_status.add_argument("--drive-minutes", type=float)
     p_status.set_defaults(func=cmd_status)
 
     # health
@@ -2006,8 +2323,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_bhist.set_defaults(func=cmd_battery_history)
 
     # charging-schedules
-    p_cs = sub.add_parser("charging-schedules", help="List charging schedules for a vehicle")
+    p_cs = sub.add_parser("charging-schedules", help="List, delete, or clear charging schedules for a vehicle")
     p_cs.add_argument("vehicle", help="Vehicle name, alias, model, VIN, or ID")
+    cs_mode = p_cs.add_mutually_exclusive_group()
+    cs_mode.add_argument(
+        "--clear",
+        action="store_true",
+        help="Remove all charging schedules (requires --confirm and --preview-id)",
+    )
+    cs_mode.add_argument(
+        "--delete",
+        nargs="+",
+        type=int,
+        metavar="INDEX",
+        help="Remove 1-based schedule index(es) (requires --confirm and --preview-id)",
+    )
+    _add_confirm_flags(p_cs)
+    p_cs.add_argument("--preview-id", help="Use the ID from the approved charging schedule preview")
     p_cs.add_argument("--json", action="store_true", help="Output JSON")
     p_cs.set_defaults(func=cmd_charging_schedules)
 
@@ -2042,6 +2374,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cs_limit.add_argument("vehicle", help="Vehicle name, alias, model, VIN, or ID")
     p_cs_limit.add_argument("percent", type=int, help="Target charge limit percentage (50-100)")
     _add_confirm_flags(p_cs_limit, with_transport=True)
+    p_cs_limit.add_argument("--expected-limit", type=int)
     p_cs_limit.set_defaults(func=cmd_charge)
 
     # climate
@@ -2054,6 +2387,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl_on.add_argument("--unit", choices=["f", "c"], default="f", help="Temperature unit (default: f)")
     p_cl_on.add_argument("--defrost", action="store_true", help="Also enable front defrost/defog")
     _add_confirm_flags(p_cl_on, with_transport=True)
+    p_cl_on.add_argument("--action-key")
     p_cl_on.set_defaults(func=cmd_climate)
 
     p_cl_off = climate_sub.add_parser("off", help="Disable cabin pre-conditioning")
@@ -2085,6 +2419,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_loc.add_argument("vehicle", help="Vehicle name, alias, model, VIN, or ID")
     p_loc.add_argument("location", help="Address, place name, or 'lat,lng'")
     _add_confirm_flags(p_loc)
+    p_loc.add_argument("--action-key")
     p_loc.set_defaults(func=cmd_send_location)
 
     # drive-time
@@ -2092,6 +2427,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dt.add_argument("vehicle", help="Vehicle name, alias, model, VIN, or ID")
     p_dt.add_argument("destination", help="Address or place name")
     p_dt.add_argument("--json", action="store_true", help="Output JSON")
+    p_dt.add_argument("--origin")
     p_dt.set_defaults(func=cmd_drive_time)
 
     # departure-schedule
