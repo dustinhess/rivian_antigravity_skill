@@ -73,7 +73,7 @@ Run `rivian_cli.py` using `~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/s
    - Monitoring (`status`), `send-location`, and `departure-schedule create` work immediately after login. Direct remote commands (`charge`, `climate`, `wake`) require an enrolled key per vehicle:
    ```bash
    ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py enroll-key "<vehicle>" --device-name "Antigravity Assistant" --confirm
-   # Install optional bleak dependency once if needed, then pair over BLE near the vehicle with "Set Up" tapped on touchscreen:
-   ~/.agents/skills/rivian/.venv/bin/python3 -m pip install "rivian-python-client[ble]"
+   # Install pinned dependencies (including optional bleak BLE support) once if needed, then pair over BLE near the vehicle with "Set Up" tapped on touchscreen:
+   ~/.agents/skills/rivian/.venv/bin/python3 -m pip install -r ~/.agents/skills/rivian/requirements.txt
    ~/.agents/skills/rivian/.venv/bin/python3 ~/.agents/skills/rivian/scripts/rivian_cli.py pair-ble "<vehicle>"
    ```

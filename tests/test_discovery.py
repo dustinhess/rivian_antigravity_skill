@@ -58,3 +58,31 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("future_feature", result["features"])
         self.assertFalse(result["fresh"])
         self.assertNotIn("gnssLocation", result["telemetry"])
+
+    def test_gql_state_validation_and_discovery_guards(self):
+        with self.assertRaises(SystemExit) as cm:
+            cli._check_gql_vehicle_state(
+                {"data": {"vehicleState": {"batteryLevel": {"value": 80}}}, "errors": [{"message": "partial fault", "path": ["secret"]}]},
+                "Vehicle",
+            )
+        self.assertIn("partial fault", str(cm.exception))
+        self.assertNotIn("secret", str(cm.exception))
+        with self.assertRaises(SystemExit):
+            cli._check_gql_vehicle_state({"data": {"vehicleState": {}}}, "Vehicle")
+        with self.assertRaises(SystemExit):
+            asyncio.run(cli.cmd_discovery(cli.build_parser().parse_args(["discover", "--max-age-minutes", "0"])))
+
+    def test_drive_time_fails_when_drive_details_missing(self):
+        fake = Mock()
+        fake.close = AsyncMock()
+        fake.get_vehicle_state = AsyncMock(return_value=Mock(json=AsyncMock(return_value={
+            "data": {"vehicleState": {"gnssLocation": {"latitude": 37.7749, "longitude": -122.4194}}}
+        })))
+        fake.search_places = AsyncMock(return_value=[{"name": "Place", "location": {"formattedAddress": "123 Main St"}}])
+        info = {"vehicles": [{"id": "vid", "name": "Vehicle", "vehicle": {"vehicleState": {}}}]}
+        with patch.object(cli, "_load_session", return_value={"access_token": "tok"}), \
+             patch.object(cli, "_load_aliases", return_value={"vehicle": "vid"}), \
+             patch.object(cli, "_make_client", return_value=fake), \
+             patch.object(cli, "_fetch_user_info", AsyncMock(return_value=info)):
+            with self.assertRaises(SystemExit):
+                asyncio.run(cli.cmd_drive_time(cli.build_parser().parse_args(["drive-time", "vehicle", "123 Main St", "--json"])))

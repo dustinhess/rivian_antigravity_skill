@@ -175,7 +175,11 @@ class MonitorTest(unittest.TestCase):
 
     def test_wait_result_validation_and_last_known_fault(self):
         self.assertIsNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "complete", "status": "ok"}}))
+        self.assertIsNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "complete", "status": "success"}}))
         self.assertIsNotNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "timeout", "status": "unknown"}}))
+        self.assertIsNotNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "complete", "status": "timeout"}}))
+        self.assertIsNotNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "complete", "status": "undefined"}}))
+        self.assertIsNotNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "complete", "status": None}}))
         self.assertIsNotNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": {"progress": "complete", "status": "failed"}}))
         self.assertIsNotNone(cli._check_wait_result({"transport": "parallax", "command": "x", "result": None}))
         self.assertIsNone(cli._check_wait_result({"transport": "legacy", "command": "x", "result": {"state": "PROCESSED"}}))

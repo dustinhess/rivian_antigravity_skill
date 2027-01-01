@@ -647,7 +647,9 @@ def _check_wait_result(res: dict[str, Any]) -> str | None:
         progress = str(result.get("progress") or "").lower()
         status = str(result.get("status") or "").lower()
         error = result.get("error")
-        if progress != "complete" or status in {"failed", "invalid_request", "not_supported", "unknown", "error"} or error:
+        # Parallax decodes RESPONSE_STATUS_TIMEOUT/UNDEFINED/missing as "timeout"/"undefined"/"";
+        # require an explicit success status instead of a denylist.
+        if progress != "complete" or status not in {"success", "ok"} or error:
             detail = f"progress={progress or 'unknown'}, status={status or 'unknown'}"
             if error:
                 detail += f", error={error}"
@@ -920,12 +922,19 @@ def _print_status_block(s: dict[str, Any], unit: str) -> None:
 
 
 def _check_gql_vehicle_state(data: dict[str, Any], vehicle_name: str) -> dict[str, Any]:
-    """Extract `vehicleState` from a GraphQL response and fail loudly on empty state with errors."""
-    state = (data.get("data") or {}).get("vehicleState") or {}
-    if not state and data.get("errors"):
-        raise SystemExit(
-            f"Error: Rivian GraphQL returned errors for '{vehicle_name}': {json.dumps(data['errors'])}"
-        )
+    """Extract `vehicleState` from a GraphQL response and fail loudly on errors or empty state."""
+    errors = data.get("errors")
+    if errors:
+        msgs = []
+        if isinstance(errors, list):
+            for err in errors[:3]:
+                if isinstance(err, dict) and isinstance(err.get("message"), str):
+                    msgs.append(err["message"])
+        detail = "; ".join(msgs) if msgs else f"{len(errors) if isinstance(errors, list) else 1} error(s)"
+        raise SystemExit(f"Error: Rivian GraphQL returned errors for '{vehicle_name}': {detail}")
+    state = (data.get("data") or {}).get("vehicleState")
+    if not isinstance(state, dict) or not state:
+        raise SystemExit(f"Error: Rivian GraphQL returned empty vehicle state for '{vehicle_name}'.")
     return state
 
 
@@ -1000,6 +1009,8 @@ def _trip_plan(status, estimate, args, now):
 
 async def cmd_discovery(args):
     from vehicle_trends import trends
+    if args.max_age_minutes <= 0:
+        raise SystemExit("max-age-minutes must be positive.")
     if args.command == "trip-plan" and (args.kw is not None and (not math.isfinite(args.kw) or args.kw <= 0)
             or min(args.buffer_minutes, args.climate_minutes) < 0):
         raise SystemExit("Use positive charging power and nonnegative time buffers.")
@@ -1038,7 +1049,8 @@ async def cmd_discovery(args):
                 item["status"] = "unknown"
                 continue
             status = _format_vehicle_status(v, state, "f")
-            stamp = _reported_time(fields["batteryLevel"]["timestamp"]) or _reported_time(status.get("last_sync"))
+            # Do not fall back to cloud last_sync for telemetry freshness (mirrors vehicle_monitor.py).
+            stamp = _reported_time(fields["batteryLevel"]["timestamp"])
             fresh = bool(stamp and -60 <= (now-stamp).total_seconds() <= args.max_age_minutes*60)
             item["last_sync"] = status.get("last_sync")
             item["sample_at"] = stamp.isoformat() if stamp else None
@@ -1060,7 +1072,8 @@ async def cmd_discovery(args):
                           charging=ev["plug_known"] and status["charger_state"] == "charging_active",
                           is_home=status["is_home"] if ev["location_fresh"] else None,
                           psi=psi, input_kwh=args.input_kwh)
-            if fresh and not payload.get("errors") and (not rows or stamp > _reported_time(rows[-1]["at"])):
+            prev_at = _reported_time(rows[-1].get("at")) if rows and isinstance(rows[-1], dict) else None
+            if fresh and not payload.get("errors") and (prev_at is None or stamp > prev_at):
                 rows = (rows+[sample])[-365:]
                 if args.record:
                     _write_json(path, {"rows": rows})
@@ -2016,14 +2029,18 @@ async def cmd_drive_time(args: argparse.Namespace) -> None:
         drive = top.get("driveDetails") or {}
         dist_m = drive.get("driveDistance")
         dur_s = drive.get("driveDuration")
+        if not isinstance(dist_m, (int, float)) or isinstance(dist_m, bool) or not isinstance(dur_s, (int, float)) or isinstance(dur_s, bool):
+            raise SystemExit(
+                f"Error: Rivian returned a place match for '{args.destination}' without drive distance/duration."
+            )
         out = {
             "vehicle": vehicle["name"],
             "destination_query": args.destination,
             "origin_address": (origin.get("location") or {}).get("formattedAddress") if args.origin else None,
             "matched_name": top.get("name"),
             "address": (top.get("location") or {}).get("formattedAddress"),
-            "drive_distance_miles": round(dist_m * M_TO_MILES, 1) if isinstance(dist_m, (int, float)) else None,
-            "drive_duration_minutes": int(round(dur_s / 60.0)) if isinstance(dur_s, (int, float)) else None,
+            "drive_distance_miles": round(dist_m * M_TO_MILES, 1),
+            "drive_duration_minutes": int(round(dur_s / 60.0)),
         }
         if args.json:
             print(json.dumps(out, indent=2))
